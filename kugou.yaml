@@ -1,0 +1,167 @@
+# NOMESS source adapter (YAML-only). Validate with `nomess rules check`; upstream APIs may change.
+# 依据：NOMESS 来源探测记录（2026-12-25）；公开仓库只保留适配器测试 fixture。
+# 结论：搜索 / 歌曲详情 / 专辑详情 / 歌词(LRC) / 封面匿名可用，实测路径不需要签名或 Cookie。
+# 注意：本样本 3 首歌曲的 m.kugou.com 详情都返回 error="需要付费" 且 timeLength=0，
+#       但搜索响应里 Duration 正常；所以候选时长以搜索字段为准，详情时长只在非 0 时兜底。
+# 注意：krcs 的 accesskey 是短期凭据，不能落日志/规则；规则只在同一次运行内传递。
+version: 1
+id: kugou
+name: 酷狗音乐
+status: draft
+enabled: true
+anonymous: true
+checked_at: "2026-12-25T23:20:47+08:00"
+rate_per_sec: 1
+proxy: ""
+base_url: https://songsearch.kugou.com
+allowed_hosts:
+  - songsearch.kugou.com
+  - m.kugou.com
+  - mobilecdn.kugou.com
+  - krcs.kugou.com
+  - lyrics.kugou.com
+  - imge.kugou.com
+headers:
+  User-Agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+  # 实测不带 Referer 也是 200；无需 Cookie
+# 实测替代端点：
+# - https://mobilecdn.kugou.com/... → 证书主机名不匹配（SSL CERTIFICATE_VERIFY_FAILED）；同一路径 http:// 可用。
+# - https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=... → 200 {"status":0,"err_code":20010}，
+#   需要签名/Cookie；M0 不使用。
+search:
+  - http:
+      as: search
+      method: GET
+      path: /song_search_v2
+      query:
+        keyword: "{{ input.title }} {{ input.artist }}"
+        page: 1
+        pagesize: 5
+        platform: WebFilter
+        userid: -1
+        clientver: 2000
+        iscorrection: 1
+        privilege_filter: 0
+        filter: 10
+      assert:
+        status: 200
+        json_paths:
+          - data.lists
+  - when:
+      condition: "search.status != 1"
+      then:
+        error: risk_or_schema
+  - bind:
+      from: search.data.lists
+      to: candidates
+      fields:
+        provider_id: { from: FileHash, as: string }
+        title:       { from: SongName }
+        artists:     { from: "SingerName", as: list }   # 实测字符串；多艺人以分隔符拼接，未拆
+        album:       { from: AlbumName }
+        album_id:    { from: AlbumID, as: string }
+        duration_s:  { from: Duration, as: int }         # 秒；本样本 269 / 268 / 261 等
+        cover_url:
+          from: Image
+          transforms:
+            - { replace: { "{size}": "400" } }           # 实测 URL 带 {size} 占位符；需 replace 转换
+            - { replace: { "http://": "https://" } }     # 实测 https 可访问
+# 歌曲详情：m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=...
+# 返回 songName/author_name/album_img/albumid/fileName/error/timeLength；
+# 本样本全部 error="需要付费"、timeLength=0；album_name 也没返回。不要用它覆盖搜索里的时长/专辑。
+detail:
+  - http:
+      as: song
+      method: GET
+      url: https://m.kugou.com/app/i/getSongInfo.php
+      query:
+        cmd: playInfo
+        hash: "{{ candidate.provider_id }}"
+      assert:
+        status: 200
+  - bind:
+      from: song
+      to: detail
+      fields:
+        title:       { from: songName }
+        artist:      { from: author_name }
+        album_id:    { from: "albumid", as: string }
+        cover_url:   { from: album_img }                # 同样带 {size}
+        file_name:   { from: fileName }                 # 实测形如 "林俊杰 - 江南"
+        pay_error:   { from: error }                    # 实测 "需要付费"
+        duration_s:  { from: timeLength, as: int }       # 实测 0；仅非 0 时可信
+        # duration_s 兜底：coalesce(detail.timeLength, candidate.duration_s) —— 需要 coalesce/default 转换
+# 专辑详情：mobilecdn 只能 HTTP（HTTPS 证书不匹配）。data.albumname/imgurl/publishtime；
+# 本样本 songcount=0，没有曲目列表；专辑级曲目仍需搜索或歌曲详情。
+album:
+  - http:
+      as: album
+      method: GET
+      url: http://mobilecdn.kugou.com/api/v3/album/info
+      query:
+        albumid: "{{ candidate.album_id }}"
+      assert:
+        status: 200
+        json_paths:
+          - data
+  - bind:
+      from: album.data
+      to: album_detail
+      fields:
+        album_id:   { from: "albumid", as: string }
+        name:       { from: albumname }
+        cover_url:  { from: imgurl }                    # 实测带 {size}
+        publish_at: { from: publishtime }              # 实测 "2004-06-04 00:00:00"
+        # songcount 实测 0，不可依赖
+# 歌词：两步。krcs 搜索 → 候选 id/accesskey → lyrics 下载。
+# 下载 fmt=lrc 的 content 是 base64 文本（解码后为 LRC）；fmt=krc 是 base64 的 krc1 加密体。
+lyrics:
+  - http:
+      as: lyric_search
+      method: GET
+      url: https://krcs.kugou.com/search
+      query:
+        ver: 1
+        man: yes
+        client: mobi
+        keyword: ""
+        duration: "{{ candidate.duration_s }}"
+        hash: "{{ candidate.provider_id }}"
+      assert:
+        status: 200
+        json_paths:
+          - candidates
+  - bind:
+      from: lyric_search.candidates[0]
+      to: lyric_candidate
+      fields:
+        id:        { from: id, as: string }
+        accesskey: { from: accesskey, as: string }     # 短期凭据，勿落日志
+        krctype:   { from: krctype, as: int }
+        score:     { from: score, as: int }
+  - http:
+      as: lyric_dl
+      method: GET
+      url: https://lyrics.kugou.com/download
+      query:
+        ver: 1
+        client: pc
+        id: "{{ lyric_candidate.id }}"
+        accesskey: "{{ lyric_candidate.accesskey }}"
+        fmt: lrc
+        charset: utf8
+      assert:
+        status: 200
+  - when:
+      condition: "lyric_dl.status != 200"
+      then:
+        error: schema_or_risk
+  - bind:
+      to: lyrics
+      fields:
+        lrc:    { from: lyric_dl.content, transforms: [base64] }   # 解码后是 LRC 文本
+        format: { from: lyric_dl.fmt }                             # 实测 lrc
+        # 实测 LRC 可能以 UTF-8 BOM 开头；需要 strip_bom/trim_bom 转换
+# KRC 备注（本规则不使用）：
+# - fmt=krc 返回 {"status":200,"fmt":"krc","content":"<base64>"}；base64 解码前 4 字节为 "krc1"，
+#   内容加密，v1 不解密。若以后必须用 KRC，需要本地 hook（krc 解密）；本样本 fmt=lrc 已够用。

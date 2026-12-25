@@ -1,0 +1,60 @@
+# NOMESS adapter: MusicBrainz tag source. YAML-only; keep credentials out of Git.
+# MusicBrainz search was live-probed but returned HTTP 503 on this host at install time.
+version: 1
+id: musicbrainz
+name: MusicBrainz
+status: draft
+enabled: true
+anonymous: true
+rate_per_sec: 1
+proxy: ""
+base_url: https://musicbrainz.org
+allowed_hosts:
+  - musicbrainz.org
+headers:
+  User-Agent: "{{ sources.user_agent }}"
+  Accept: application/json
+capabilities: [tags]
+search:
+  - http:
+      as: search
+      method: GET
+      path: /ws/2/recording/
+      query:
+        query: 'recording:"{{ input.title }}" AND artist:"{{ input.artist }}"'
+        fmt: json
+        limit: 5
+      response: json
+      assert:
+        status: 200
+        json_paths: [recordings]
+  - bind:
+      from: search.recordings
+      to: candidates
+      fields:
+        provider_id: {from: id}
+        title: {from: title}
+        artists: {from: "artist-credit[*].name"}
+        album: {from: "releases[0].title"}
+        album_artist: {from: "artist-credit[0].name"}
+        duration_ms:
+          from: length
+          transforms:
+            - default: 0
+          as: int
+        year:
+          from: "releases[0].date"
+          transforms:
+            - regex:
+                pattern: "^([0-9]{4})"
+                group: 1
+        release_date: {from: "releases[0].date"}
+        provider_url:
+          template: "https://musicbrainz.org/recording/{{ id }}"
+tests:
+  - name: search-imagine
+    section: search
+    input: {title: Imagine, artist: John Lennon}
+    fixtures:
+      search: fixtures/musicbrainz-imagine-search.json
+    expect_candidates: 1

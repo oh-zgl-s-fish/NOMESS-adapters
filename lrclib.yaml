@@ -1,0 +1,71 @@
+# NOMESS adapter: LRCLIB lyrics source. YAML-only; keep credentials out of Git.
+version: 1
+id: lrclib
+name: LRCLIB
+status: live
+enabled: true
+anonymous: true
+rate_per_sec: 1
+proxy: ""
+base_url: https://lrclib.net
+allowed_hosts:
+  - lrclib.net
+headers:
+  User-Agent: "{{ sources.user_agent }}"
+  Accept: application/json
+capabilities: [lyrics]
+search:
+  - http:
+      as: search
+      method: GET
+      path: /api/search
+      query:
+        track_name: "{{ input.title }}"
+        artist_name: "{{ input.artist }}"
+        album_name: "{{ input.album }}"
+      response: json
+      assert:
+        status: 200
+  - bind:
+      from: search
+      to: candidates
+      fields:
+        provider_id: {from: id, as: string}
+        title: {from: trackName}
+        artists: {from: artistName}
+        album: {from: albumName}
+        duration_ms:
+          from: duration
+          transforms: [sec_to_ms]
+          as: int
+lyrics:
+  - http:
+      as: lyric
+      method: GET
+      path: "/api/get/{{ candidate.provider_id }}"
+      response: json
+      assert:
+        status: 200
+  - bind:
+      to: lyrics
+      fields:
+        lrc: {from: lyric.syncedLyrics}
+        format: {const: lrc}
+tests:
+  - name: search-imagine
+    section: search
+    input: {title: Imagine, artist: John Lennon}
+    fixtures:
+      search: fixtures/lrclib-imagine-search.json
+    expect_candidates: 20
+  - name: lyrics-imagine
+    section: lyrics
+    candidate:
+      provider_id: "7070568"
+      title: Imagine
+      artists: [John Lennon]
+      album: John Lennon Signature Box
+      duration_ms: 188000
+    fixtures:
+      lyric: fixtures/lrclib-imagine-get.json
+    expect_lyrics: true

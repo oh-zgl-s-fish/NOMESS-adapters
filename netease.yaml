@@ -1,0 +1,124 @@
+# NOMESS source adapter (YAML-only). Validate with `nomess rules check`; upstream APIs may change.
+# 依据：NOMESS 来源探测记录（2026-12-25）；公开仓库只保留适配器测试 fixture。
+# 结论：搜索 / 歌曲详情 / 歌词 / 封面匿名可用；专辑详情接口会间歇返回 HTTP 200 + code=-462（要求绑定手机）。
+# 本文件只写实测字段；`when`/`assert`/`error` 的写法是意图草案，需 M1 引擎定稿。
+version: 1
+id: netease
+name: 网易云音乐
+status: draft
+enabled: true
+anonymous: true
+checked_at: "2026-12-25T23:20:47+08:00"
+rate_per_sec: 1
+proxy: ""
+base_url: https://music.163.com
+allowed_hosts:
+  - music.163.com
+  - p1.music.126.net
+  - p2.music.126.net
+headers:
+  User-Agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+  Referer: https://music.163.com/     # 实测省略也能 200；保留
+# 实测：/api/cloudsearch/pc 返回 result.songs[]（ar/al/dt 新结构）。
+# 注意：/api/search/get/web 旧接口对"晴天 周杰伦"只返回翻唱/上传版，不用它做搜索。
+search:
+  - http:
+      as: search
+      method: GET
+      path: /api/cloudsearch/pc
+      query:
+        s: "{{ input.title }} {{ input.artist }}"
+        type: 1
+        limit: 5
+        offset: 0
+      assert:
+        status: 200
+        json_paths:
+          - result.songs
+  - when:                            # 需要：把 API 级错误映射成风控，而不是 no_match/schema_error
+      condition: "search.code != 200"
+      then:
+        error: risk_control          # 实测 -462 "请绑定手机后再试哦~"
+  - bind:
+      from: search.result.songs
+      to: candidates
+      fields:
+        provider_id: { from: id, as: string }
+        title:       { from: name }
+        artists:     { from: "ar[*].name", as: list }
+        album:       { from: al.name }
+        album_id:    { from: "al.id", as: string }
+        duration_ms: { from: dt, as: int }       # 毫秒
+        cover_url:   { from: al.picUrl }         # 实测可能是 http://p1...；/assets 取图时按 https 处理
+# 歌曲详情：songs[0].duration 为毫秒；album.publishTime 为毫秒时间戳。
+detail:
+  - http:
+      as: song
+      method: GET
+      path: /api/song/detail
+      query:
+        ids: "[{{ candidate.provider_id }}]"
+      assert:
+        status: 200
+        json_paths:
+          - songs
+  - bind:
+      from: song.songs[0]
+      to: detail
+      fields:
+        duration_ms:  { from: duration, as: int }
+        album:        { from: album.name }
+        album_id:     { from: "album.id", as: string }
+        cover_url:    { from: album.picUrl }
+        release_ms:   { from: album.publishTime, as: int }
+        track_number: { from: no, as: int }
+        disc:         { from: disc }
+        album_artist: { from: album.artist.name }  # 实测 .empty 表示无
+# 专辑详情：/api/album/{album_id}。实测 1 次 200 正常；随后同接口 HTTP 200 + code=-462（绑定手机）。
+# 建议：M1 不依赖它，专辑名/封面从歌曲详情取；若调用，必须识别 -462 并熔断。
+album:
+  - http:
+      as: album
+      method: GET
+      path: "/api/album/{{ candidate.album_id }}"
+      assert:
+        status: 200
+        json_paths:
+          - album
+  - when:
+      condition: "album.code == -462"
+      then:
+        error: risk_control
+  - bind:
+      from: album.album
+      to: album_detail
+      fields:
+        album_id:    { from: id, as: string }
+        name:        { from: name }
+        cover_url:   { from: picUrl }
+        publish_ms:  { from: publishTime, as: int }
+        # songs[] 可再用 foreach 取曲目；M0 未依赖专辑曲目列表
+# 歌词：/api/song/lyric?id=&lv=1&kv=1&tv=-1，返回 lrc.lyric（LRC 文本，非 base64）。
+lyrics:
+  - http:
+      as: lyric
+      method: GET
+      path: /api/song/lyric
+      query:
+        id: "{{ candidate.provider_id }}"
+        lv: 1
+        kv: 1
+        tv: -1
+      assert:
+        status: 200
+        json_paths:
+          - lrc.lyric
+  - bind:
+      to: lyrics
+      fields:
+        lrc:    { from: lyric.lrc.lyric }
+        format: { const: lrc }        # 实测含 [mm:ss.xxx] 时间轴
+# 封面：由候选 cover_url 交给 assets 下载。
+# 实测 content-type=image/jpg 但 magic 为 PNG(89504e47) 的情况；落盘扩展名必须按 magic 判断，
+# 不能按 URL 后缀。
+# cover_url 的 http->https 用转换链或 assets 统一处理。

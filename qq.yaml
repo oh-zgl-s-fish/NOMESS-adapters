@@ -1,0 +1,126 @@
+# NOMESS source adapter (YAML-only). Validate with `nomess rules check`; upstream APIs may change.
+# 依据：NOMESS 来源探测记录（2026-12-25）；公开仓库只保留适配器测试 fixture。
+# 结论：搜索 / 歌曲详情 / 专辑详情 / 歌词 / 封面匿名可用，但搜索必须带 Referer；不需要 Cookie/签名。
+# 注意：可用搜索在 shc.y.qq.com；详情/专辑/歌词在 c.y.qq.com；封面在 y.gtimg.cn。
+#       方案 4.2 示例只有单一 base_url，这里需要 http 步骤级 url（或 host/base_url 覆盖）。
+version: 1
+id: qq
+name: QQ音乐
+status: draft
+enabled: true
+anonymous: true
+checked_at: "2026-12-25T23:20:47+08:00"
+rate_per_sec: 1
+proxy: ""
+base_url: https://shc.y.qq.com
+allowed_hosts:
+  - shc.y.qq.com
+  - c.y.qq.com
+  - y.qq.com
+  - y.gtimg.cn
+headers:
+  User-Agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+  Referer: https://y.qq.com/          # 必需：去掉后 200 + subcode=-10001 "禁止跨域访问"/"Refer Error"
+# 实测替代端点：
+# - c.y.qq.com/soso/fcgi-bin/client_search_cp → HTTP 500（约 5s，空 body），不要用。
+# - u.y.qq.com/cgi-bin/musicu.fcg DoSearchForQQMusicDesktop → HTTP 200 但 meta.sum=0 / song.list=[]，不要用。
+search:
+  - http:
+      as: search
+      method: GET
+      path: /soso/fcgi-bin/search_for_qq_cp
+      query:
+        w: "{{ input.title }} {{ input.artist }}"
+        format: json
+        p: 1
+        n: 5
+      assert:
+        status: 200
+        json_paths:
+          - data.song.list
+  - when:
+      condition: "search.subcode == -10001"     # 缺 Referer 的错误形状
+      then:
+        error: header_or_risk
+  - bind:
+      from: search.data.song.list
+      to: candidates
+      fields:
+        provider_id: { from: songmid, as: string }
+        title:       { from: songname }
+        artists:     { from: "singer[*].name", as: list }
+        album:       { from: albumname }
+        album_mid:   { from: albummid }
+        duration_s:  { from: interval, as: int }          # 秒
+        pubtime_s:   { from: pubtime, as: int }
+        cover_url:   { template: "https://y.gtimg.cn/music/photo_new/T002R300x300M000{{ albummid }}.jpg" }
+# 歌曲详情：data[0].interval 秒；album.mid / album.name / time_public。
+detail:
+  - http:
+      as: song
+      method: GET
+      url: https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg
+      query:
+        songmid: "{{ candidate.provider_id }}"
+        format: json
+      assert:
+        status: 200
+        json_paths:
+          - data
+  - bind:
+      from: song.data[0]
+      to: detail
+      fields:
+        duration_s:   { from: interval, as: int }
+        album:        { from: album.name }
+        album_mid:    { from: album.mid }
+        release_date: { from: time_public }              # 实测形如 2004-06-04
+        track_number: { from: index_album, as: int }
+        disc:         { from: index_cd, as: int }
+        genre:        { from: genre }
+# 专辑详情：data 含 name / aDate / company / list；实测可用。
+album:
+  - http:
+      as: album
+      method: GET
+      url: https://c.y.qq.com/v8/fcg-bin/fcg_v8_album_info_cp.fcg
+      query:
+        albummid: "{{ candidate.album_mid }}"
+        format: json
+      assert:
+        status: 200
+        json_paths:
+          - data
+  - bind:
+      from: album.data
+      to: album_detail
+      fields:
+        album_mid:    { from: mid }
+        name:         { from: name }
+        release_date: { from: aDate }
+        company:      { from: company }
+        # list[] 为专辑曲目，M0 未依赖
+# 歌词：默认 lyric 为 base64；加 nobase64=1 返回明文 LRC（实测 200）。
+# 两路都可用；若走 base64，需 bind 后再 base64 解码。
+lyrics:
+  - http:
+      as: lyric
+      method: GET
+      url: https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg
+      query:
+        songmid: "{{ candidate.provider_id }}"
+        format: json
+        nobase64: 1
+      assert:
+        status: 200
+  - when:
+      condition: "lyric.retcode != 0 or lyric.code != 0 or lyric.subcode != 0"
+      then:
+        error: schema_or_risk
+  - bind:
+      to: lyrics
+      fields:
+        lrc:    { from: lyric.lyric }        # nobase64=1 时为 LRC 文本
+        format: { const: lrc }
+# 封面：T002R300x300M000{albummid}.jpg，实测 300×300 JPEG；本样本 3 张全部 200。
+# 封面二进制由 assets 下载；URL 模板使用 albummid，不依赖 songmid。

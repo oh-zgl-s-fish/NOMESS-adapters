@@ -1,0 +1,76 @@
+# NOMESS adapter: Cover Art Archive cover source. YAML-only; keep credentials out of Git.
+# Search resolves a release-group from MusicBrainz; the image is fetched from
+# Cover Art Archive and may redirect to archive.org / *.archive.org.
+version: 1
+id: coverartarchive
+name: Cover Art Archive
+status: draft
+enabled: true
+anonymous: true
+rate_per_sec: 1
+proxy: ""
+base_url: https://musicbrainz.org
+allowed_hosts:
+  - musicbrainz.org
+  - coverartarchive.org
+  - archive.org
+  - "*.archive.org"
+headers:
+  User-Agent: "{{ sources.user_agent }}"
+  Accept: application/json
+capabilities: [cover]
+search:
+  - http:
+      as: search
+      method: GET
+      path: /ws/2/recording/
+      query:
+        query: 'recording:"{{ input.title }}" AND artist:"{{ input.artist }}"'
+        fmt: json
+        limit: 5
+      response: json
+      assert:
+        status: 200
+        json_paths: [recordings]
+  - bind:
+      from: search.recordings
+      to: candidates
+      fields:
+        provider_id: {from: "releases[0].release-group.id"}
+        title: {from: title}
+        artists: {from: "artist-credit[*].name"}
+        album: {from: "releases[0].title"}
+        duration_ms:
+          from: length
+          transforms:
+            - default: 0
+          as: int
+        year:
+          from: "releases[0].date"
+          transforms:
+            - regex:
+                pattern: "^([0-9]{4})"
+                group: 1
+        provider_url:
+          template: "https://musicbrainz.org/recording/{{ id }}"
+cover:
+  - bind:
+      to: candidate
+      fields:
+        cover_url:
+          template: "https://coverartarchive.org/release-group/{{ candidate.provider_id }}/front-500"
+tests:
+  - name: search-nevermind
+    section: search
+    input: {title: Smells Like Teen Spirit, artist: Nirvana}
+    fixtures:
+      search: fixtures/caa-nevermind-search.json
+    expect_candidates: 1
+  - name: cover-nevermind
+    section: cover
+    candidate:
+      provider_id: "1b022e01-4da6-387b-8658-8678046e4cef"
+      title: Smells Like Teen Spirit
+      artists: [Nirvana]
+      album: Nevermind
+      duration_ms: 301000

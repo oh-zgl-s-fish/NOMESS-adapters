@@ -1,0 +1,134 @@
+# NOMESS source adapter (YAML-only). Validate with `nomess rules check`; upstream APIs may change.
+# 依据：NOMESS 来源探测记录（2026-12-25）；公开仓库只保留适配器测试 fixture。
+# 结论：搜索 / 歌曲详情 / 歌词 / 封面匿名可用；无可用专辑详情端点；专辑信息只能走 album 搜索。
+# 注意：搜索响应没有时长，必须 detail 的 length("00:04:27") 才能过时长门槛；
+#       封面是 WebP（imgItems/albumImgs，magic=RIFF...WEBP），不是 JPEG/PNG。
+version: 1
+id: migu
+name: 咪咕音乐
+status: draft
+enabled: true
+anonymous: true
+checked_at: "2026-12-25T23:20:47+08:00"
+rate_per_sec: 1
+proxy: ""
+base_url: https://app.c.nf.migu.cn
+allowed_hosts:
+  - app.c.nf.migu.cn
+  - d.musicapp.migu.cn
+headers:
+  User-Agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+  # 实测不带 Referer 也是 200；无 Cookie
+# 实测 timeout 需要 >3.1s（本样本搜索最大 3141ms），建议单请求 10s 以上。
+# 旧接口 m.music.migu.cn/migu/remoting/scr_search_tag 301 到 /v5 HTML，不要用。
+search:
+  - http:
+      as: search
+      method: GET
+      path: /MIGUM2.0/v1.0/content/search_all.do
+      query:
+        text: "{{ input.title }} {{ input.artist }}"
+        pageNo: 1
+        pageSize: 5
+        searchSwitch: '{"song":1,"album":0,"singer":0,"tagSong":1,"mv":0}'
+        isCorrect: 1
+        isCopyright: 1
+      assert:
+        status: 200
+        json_paths:
+          - songResultData.result
+  - when:
+      condition: "search.code != '000000'"
+      then:
+        error: risk_or_schema
+  - bind:
+      from: search.songResultData.result
+      to: candidates
+      fields:
+        provider_id:  { from: contentId, as: string }     # 后续 resourceinfo 用 contentId
+        song_id:      { from: id, as: string }
+        copyright_id: { from: copyrightId, as: string }
+        title:        { from: name }
+        artists:      { from: "singers[*].name", as: list }
+        album:        { from: "albums[0].name" }
+        album_id:     { from: "albums[0].id", as: string }
+        cover_url:    { from: "imgItems[0].img" }         # WebP
+        lyric_url:    { from: lyricUrl }                  # 搜索结果即带 LRC URL
+        # duration_s: 搜索响应无时长；见 detail.length -> clock_to_sec
+# 歌曲详情：resourceId 必须用 contentId（不是 id）。
+# resource[0]: songName/singer/album/albumId/length/albumImgs/lrcUrl...
+detail:
+  - http:
+      as: res
+      method: GET
+      url: https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do
+      query:
+        resourceId: "{{ candidate.provider_id }}"
+        resourceType: 2
+      assert:
+        status: 200
+        json_paths:
+          - resource
+  - bind:
+      from: res.resource[0]
+      to: detail
+      fields:
+        provider_id:  { from: contentId, as: string }
+        song_id:      { from: songId, as: string }
+        copyright_id: { from: copyrightId, as: string }
+        title:        { from: songName }
+        artists:      { from: singer, as: list }
+        album:        { from: album }
+        album_id:     { from: albumId, as: string }
+        cover_url:    { from: "albumImgs[0].img" }        # WebP
+        lyric_url:    { from: lrcUrl }
+        duration_text: { from: length }                   # 实测 "00:04:27" / "00:04:30"
+        # 需要 clock_to_sec 转换（HH:MM:SS 或 MM:SS） → duration_s
+        # duration_s: { from: length, transforms: [clock_to_sec] }
+# 专辑详情（实测不可用）：
+# - resourceinfo.do?resourceId={albumId}&resourceType=1 → HTTP 200 code="299999" "参数校验失败"
+# - albumInfo.do?albumId=... → HTTP 200 code="299996" "路由请求不支持"
+# 可用的替代：search_all.do 且 searchSwitch.album=1；结果在 albumResultData.result[]。
+# 该结果有 id/name/singer/publishDate/imgItems，但没有曲目列表。
+album_search:
+  - http:
+      as: album_search
+      method: GET
+      url: https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/search_all.do
+      query:
+        text: "{{ candidate.album }} {{ candidate.artists[0] }}"
+        pageNo: 1
+        pageSize: 3
+        searchSwitch: '{"song":0,"album":1,"singer":0,"tagSong":0,"mv":0}'
+        isCorrect: 1
+        isCopyright: 1
+      assert:
+        status: 200
+  - bind:
+      from: album_search.albumResultData.result[0]
+      to: album_detail
+      fields:
+        album_id:     { from: id, as: string }
+        name:         { from: name }
+        artist:       { from: singer }
+        publish_date: { from: publishDate }
+        cover_url:    { from: "imgItems[0].img" }         # WebP
+# 歌词：detail.lrcUrl（或搜索 lyricUrl）直接 GET，返回纯文本 LRC。
+# 实测 Content-Type 为 application/octet-stream；需要 http 支持 text 响应，而不是只解析 JSON。
+lyrics:
+  - http:
+      as: lyric_text
+      method: GET
+      url: "{{ detail.lyric_url }}"
+      response: text                                     # 方案 4.2 未定义 response: text；需补
+      assert:
+        status: 200
+        # text_starts_with: "[00:"                       # 需要 text 断言
+  - bind:
+      to: lyrics
+      fields:
+        lrc:    { from: lyric_text }
+        format: { const: lrc }
+# 封面：WebP。实测 3 张全部 200，content-type=image/webp，magic=52494646...57454250。
+# 方案只写 cover.jpg/cover.png；要么补 WebP 解码/转码，要么允许 cover.webp（Navidrome cover.* 可匹配）。
+# 另外需按 magic 判定格式，不能信 URL 后缀。
